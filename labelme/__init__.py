@@ -1,7 +1,33 @@
 # flake8: noqa
 
 import logging
+import os
 import sys
+
+# PyQt5 wheels bundle an older MSVC runtime that can crash ONNX Runtime when
+# it is loaded after Qt.  Preload the newer System32 VC runtime first on
+# Windows so both legacy manual mode and the optional AI runtime coexist.
+if sys.platform == "win32":
+    try:
+        import ctypes
+
+        _system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        for _runtime_name in (
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+        ):
+            _runtime_path = os.path.join(
+                _system_root, "System32", _runtime_name
+            )
+            if os.path.isfile(_runtime_path):
+                try:
+                    ctypes.WinDLL(_runtime_path)
+                except OSError:
+                    pass
+    except Exception:
+        pass
 
 from qtpy import QT_VERSION
 

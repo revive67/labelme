@@ -125,6 +125,9 @@ def main():
         author_email="www.kentaro.wada@gmail.com",
         url="https://github.com/wkentaro/labelme",
         install_requires=get_install_requires(),
+        extras_require={
+            "ai": ["onnxruntime>=1.14.1", "scikit-image"],
+        },
         license="GPLv3",
         keywords="Image Annotation, Machine Learning",
         classifiers=[

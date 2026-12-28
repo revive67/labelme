@@ -77,6 +77,8 @@ canvas:
     linestrip: false
 
 shortcuts:
+  ai_toggle: Ctrl+Alt+A
+  ai_batch: null
   close: Ctrl+W
   open: Ctrl+O
   open_dir: Ctrl+U
@@ -112,3 +114,14 @@ shortcuts:
   edit_label: Ctrl+E
   toggle_keep_prev_mode: Ctrl+P
   remove_selected_point: [Meta+H, Backspace]
+
+ai:
+  enabled: true
+  model_dir: ~/.labelme/models
+  default_model: null
+  device: cpu
+  threshold: 0.5
+  polygon_epsilon: 1.5
+  min_polygon_area: 16
+  default_label: object
+  keep_existing: true

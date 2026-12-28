@@ -1,0 +1,15 @@
+{
+  "name": "tiny_demo",
+  "type": "sam_onnx",
+  "encoder": "encoder.onnx",
+  "decoder": "decoder.onnx",
+  "input_size": 256,
+  "prompt_types": [
+    "point",
+    "box"
+  ],
+  "threshold": 0.5,
+  "score_threshold": 0.0,
+  "auto_prompt": "grid",
+  "grid_size": 4
+}

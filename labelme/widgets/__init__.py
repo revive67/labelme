@@ -2,6 +2,9 @@
 
 from .brightness_contrast_dialog import BrightnessContrastDialog
 
+from .ai_panel import AiPanel
+from .ai_panel import BatchDialog
+
 from .canvas import Canvas
 
 from .color_dialog import ColorDialog

@@ -3,4 +3,7 @@ github2pypi==1.0.0
 hacking==4.1.0
 pytest
 pytest-qt
+onnxruntime>=1.14.1
+scikit-image
+onnx
 twine

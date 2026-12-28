@@ -1,3 +1,4 @@
+import numpy as np
 from qtpy import QtCore
 from qtpy import QtGui
 from qtpy import QtWidgets
@@ -29,6 +30,8 @@ class Canvas(QtWidgets.QWidget):
     shapeMoved = QtCore.Signal()
     drawingPolygon = QtCore.Signal(bool)
     vertexSelected = QtCore.Signal(bool)
+    aiPromptRequested = QtCore.Signal(object)
+    aiPreviewAction = QtCore.Signal(str)
 
     CREATE, EDIT = 0, 1
 
@@ -95,6 +98,14 @@ class Canvas(QtWidgets.QWidget):
         # 0: right-click without selection and dragging of shapes
         # 1: right-click with selection and dragging of shapes
         self.menus = (QtWidgets.QMenu(), QtWidgets.QMenu())
+        self._ai_mode = False
+        self._ai_prompt_mode = "foreground"
+        self._ai_preview_image = None
+        self._ai_prompt_points = []
+        self._ai_box = None
+        self._ai_box_start = None
+        self._ai_box_current = None
+        self._ai_box_dragging = False
         # Set widget options.
         self.setMouseTracking(True)
         self.setFocusPolicy(QtCore.Qt.WheelFocus)
@@ -104,6 +115,92 @@ class Canvas(QtWidgets.QWidget):
 
     def setFillDrawing(self, value):
         self._fill_drawing = value
+
+    @property
+    def ai_mode(self):
+        return self._ai_mode
+
+    def setAiMode(self, enabled):
+        enabled = bool(enabled)
+        if self._ai_mode == enabled:
+            return
+        self._ai_mode = enabled
+        self._ai_box_start = None
+        self._ai_box_current = None
+        self._ai_box_dragging = False
+        if enabled:
+            self.current = None
+            self.line.points = []
+            self.unHighlight()
+            self.deSelectShape()
+            self.drawingPolygon.emit(False)
+            self.setCursor(QtCore.Qt.CrossCursor)
+        else:
+            self.unsetCursor()
+            self.clearAiPreview()
+        self.update()
+
+    def setAiPromptMode(self, mode):
+        if mode not in ("foreground", "background", "box"):
+            raise ValueError("Unsupported AI prompt mode: %s" % mode)
+        self._ai_prompt_mode = mode
+        self._ai_box_start = None
+        self._ai_box_current = None
+        self._ai_box_dragging = False
+        if self._ai_mode:
+            self.setCursor(QtCore.Qt.CrossCursor)
+        self.update()
+
+    @staticmethod
+    def _maskToOverlayImage(mask):
+        if mask is None:
+            return None
+        arr = np.asarray(mask)
+        if arr.ndim != 2 or not bool(np.any(arr)):
+            return None
+        if arr.dtype != bool:
+            arr = arr > 0.5
+        h, w = arr.shape
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[arr] = (0, 120, 255, 110)
+        rgba = np.ascontiguousarray(rgba)
+        image = QtGui.QImage(
+            rgba.data,
+            w,
+            h,
+            rgba.strides[0],
+            QtGui.QImage.Format_RGBA8888,
+        )
+        return image.copy()
+
+    def setAiPreview(self, mask, points=None, box=None):
+        self._ai_preview_image = self._maskToOverlayImage(mask)
+        self._ai_prompt_points = [
+            (float(p[0]), float(p[1]), int(p[2]))
+            for p in (points or [])
+            if len(p) >= 3
+        ]
+        self._ai_box = (
+            tuple(float(v) for v in box) if box is not None else None
+        )
+        self.update()
+
+    def clearAiPreview(self):
+        self._ai_preview_image = None
+        self._ai_prompt_points = []
+        self._ai_box = None
+        self._ai_box_start = None
+        self._ai_box_current = None
+        self._ai_box_dragging = False
+        self.update()
+
+    def _clipToPixmap(self, pos):
+        w = max(0.0, self.pixmap.width() - 1.0)
+        h = max(0.0, self.pixmap.height() - 1.0)
+        return QtCore.QPointF(
+            min(max(pos.x(), 0.0), w),
+            min(max(pos.y(), 0.0), h),
+        )
 
     @property
     def createMode(self):
@@ -160,6 +257,8 @@ class Canvas(QtWidgets.QWidget):
         self.overrideCursor(self._cursor)
 
     def leaveEvent(self, ev):
+        if self._ai_mode:
+            return
         self.unHighlight()
         self.restoreCursor()
 
@@ -211,6 +310,19 @@ class Canvas(QtWidgets.QWidget):
             return
 
         self.prevMovePoint = pos
+        if self._ai_mode:
+            if self._ai_box_dragging and self._ai_box_start is not None:
+                end = self._clipToPixmap(pos)
+                start = self._ai_box_start
+                self._ai_box_current = QtCore.QPointF(
+                    min(start.x(), end.x()),
+                    min(start.y(), end.y()),
+                ), QtCore.QPointF(
+                    max(start.x(), end.x()),
+                    max(start.y(), end.y()),
+                )
+                self.update()
+            return
         self.restoreCursor()
 
         # Polygon drawing.
@@ -365,6 +477,29 @@ class Canvas(QtWidgets.QWidget):
             pos = self.transformPos(ev.localPos())
         else:
             pos = self.transformPos(ev.posF())
+        if self._ai_mode:
+            if ev.button() == QtCore.Qt.LeftButton and self.pixmap:
+                if self._ai_prompt_mode == "box":
+                    if not self.outOfPixmap(pos):
+                        start = self._clipToPixmap(pos)
+                        self._ai_box_start = start
+                        self._ai_box_current = (start, start)
+                        self._ai_box_dragging = True
+                        self.update()
+                else:
+                    label = (
+                        1 if self._ai_prompt_mode == "foreground" else -1
+                    )
+                    self.aiPromptRequested.emit(
+                        {
+                            "kind": "point",
+                            "x": float(pos.x()),
+                            "y": float(pos.y()),
+                            "label": label,
+                        }
+                    )
+            ev.accept()
+            return
         if ev.button() == QtCore.Qt.LeftButton:
             if self.drawing():
                 if self.current:
@@ -421,6 +556,38 @@ class Canvas(QtWidgets.QWidget):
             self.prevPoint = pos
 
     def mouseReleaseEvent(self, ev):
+        if self._ai_mode:
+            if ev.button() == QtCore.Qt.LeftButton and self._ai_box_dragging:
+                start = self._ai_box_start
+                self._ai_box_dragging = False
+                self._ai_box_current = None
+                if start is not None:
+                    if QT5:
+                        end = self._clipToPixmap(
+                            self.transformPos(ev.localPos())
+                        )
+                    else:
+                        end = self._clipToPixmap(
+                            self.transformPos(ev.posF())
+                        )
+                    x1, x2 = sorted([start.x(), end.x()])
+                    y1, y2 = sorted([start.y(), end.y()])
+                    if x2 - x1 >= 3.0 and y2 - y1 >= 3.0:
+                        self.aiPromptRequested.emit(
+                            {
+                                "kind": "box",
+                                "box": [
+                                    float(x1),
+                                    float(y1),
+                                    float(x2),
+                                    float(y2),
+                                ],
+                            }
+                        )
+                self._ai_box_start = None
+                self.update()
+            ev.accept()
+            return
         if ev.button() == QtCore.Qt.RightButton:
             menu = self.menus[len(self.selectedShapesCopy) > 0]
             self.restoreCursor()
@@ -484,6 +651,9 @@ class Canvas(QtWidgets.QWidget):
         return self.drawing() and self.current and len(self.current) > 2
 
     def mouseDoubleClickEvent(self, ev):
+        if self._ai_mode:
+            ev.accept()
+            return
         # We need at least 4 points here, since the mousePress handler
         # adds an extra one before this handler is called.
         if (
@@ -680,6 +850,40 @@ class Canvas(QtWidgets.QWidget):
             drawing_shape.fill = True
             drawing_shape.paint(p)
 
+        if self._ai_preview_image is not None:
+            p.drawImage(0, 0, self._ai_preview_image)
+        box = self._ai_box
+        if (
+            self._ai_box_dragging
+            and self._ai_box_current is not None
+        ):
+            box = (
+                self._ai_box_current[0].x(),
+                self._ai_box_current[0].y(),
+                self._ai_box_current[1].x(),
+                self._ai_box_current[1].y(),
+            )
+        if box is not None:
+            x1, y1, x2, y2 = box
+            pen = QtGui.QPen(QtGui.QColor(255, 210, 0, 235))
+            pen.setWidth(max(1, int(round(2.0 / self.scale))))
+            pen.setStyle(QtCore.Qt.DashLine)
+            p.setPen(pen)
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.drawRect(QtCore.QRectF(x1, y1, x2 - x1, y2 - y1))
+        for x, y, label in self._ai_prompt_points:
+            color = (
+                QtGui.QColor(0, 220, 80, 245)
+                if int(label) == 1
+                else QtGui.QColor(235, 50, 50, 245)
+            )
+            pen = QtGui.QPen(QtGui.QColor(255, 255, 255, 230))
+            pen.setWidth(max(1, int(round(1.0 / self.scale))))
+            p.setPen(pen)
+            p.setBrush(color)
+            radius = max(2.0, 5.0 / max(self.scale, 0.0001))
+            p.drawEllipse(QtCore.QPointF(x, y), radius, radius)
+
         p.end()
 
     def transformPos(self, point):
@@ -821,6 +1025,19 @@ class Canvas(QtWidgets.QWidget):
     def keyPressEvent(self, ev):
         modifiers = ev.modifiers()
         key = ev.key()
+        if self._ai_mode:
+            if key == QtCore.Qt.Key_Escape:
+                if self._ai_box_dragging:
+                    self._ai_box_dragging = False
+                    self._ai_box_start = None
+                    self._ai_box_current = None
+                    self.update()
+                else:
+                    self.aiPreviewAction.emit("discard")
+            elif key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                self.aiPreviewAction.emit("accept")
+            ev.accept()
+            return
         if self.drawing():
             if key == QtCore.Qt.Key_Escape and self.current:
                 self.current = None
@@ -922,4 +1139,10 @@ class Canvas(QtWidgets.QWidget):
         self.restoreCursor()
         self.pixmap = None
         self.shapesBackups = []
+        self._ai_preview_image = None
+        self._ai_prompt_points = []
+        self._ai_box = None
+        self._ai_box_start = None
+        self._ai_box_current = None
+        self._ai_box_dragging = False
         self.update()

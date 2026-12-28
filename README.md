@@ -51,6 +51,20 @@ It is written in Python and uses Qt for its graphical interface.
 - [x] Exporting VOC-format dataset for semantic/instance segmentation. ([semantic segmentation](examples/semantic_segmentation), [instance segmentation](examples/instance_segmentation))
 - [x] Exporting COCO-format dataset for instance segmentation. ([instance segmentation](examples/instance_segmentation))
 
+### AI-assisted annotation (course final build)
+
+This repository extends the v5.2.1 baseline with the AI assistant module designed in the course documents:
+
+- Local ONNX encoder/decoder models discovered from `~/.labelme/models/<name>/manifest.json`
+- Foreground/background point prompts and box prompts with semi-transparent mask preview
+- Mask-to-polygon conversion (scikit-image + RDP), acceptance into ordinary editable `Shape`s, and `ai_*` metadata in JSON extension fields
+- Background inference (`QThread`), latest-request-wins/cancellation, stale-result dropping, and manual-mode fallback on errors
+- Directory batch pre-annotation with progress, cancel, skip-existing and per-image failure lists
+- Optional `ai` extra: `pip install -e ".[ai]"` (`onnxruntime>=1.14.1`, `scikit-image`)
+
+A deterministic offline demo model is bundled at `examples/ai_models/tiny_demo/` (see its README).
+Copy it into `%USERPROFILE%\.labelme\models\tiny_demo` (Windows) or `~/.labelme/models/tiny_demo` before starting labelme if you want to try AI mode immediately. Real SAM ONNX weights are not bundled; place them using the same manifest layout. JSON files with AI fields remain compatible with original v5.2.1 (all AI fields are stored through `Shape.other_data`).
+
 
 
 ## Requirements

@@ -19,12 +19,16 @@ from labelme import __appname__
 from labelme import PY2
 
 from . import utils
+from labelme.ai.controller import AiController
+from labelme.ai.models import AiState
 from labelme.config import get_config
 from labelme.label_file import LabelFile
 from labelme.label_file import LabelFileError
 from labelme.logger import logger
 from labelme.shape import Shape
 from labelme.widgets import BrightnessContrastDialog
+from labelme.widgets import AiPanel
+from labelme.widgets import BatchDialog
 from labelme.widgets import Canvas
 from labelme.widgets import FileDialogPreview
 from labelme.widgets import LabelDialog
@@ -376,6 +380,24 @@ class MainWindow(QtWidgets.QMainWindow):
             enabled=False,
         )
 
+        aiMode = action(
+            "AI &Mode",
+            self.toggleAiMode,
+            shortcuts.get("ai_toggle"),
+            "done",
+            "Toggle AI assisted annotation mode",
+            checkable=True,
+            enabled=False,
+        )
+        aiBatch = action(
+            "AI &Batch Annotate...",
+            self.openBatchDialog,
+            shortcuts.get("ai_batch"),
+            "open",
+            "Run AI pre-annotation on a directory",
+            enabled=True,
+        )
+
         delete = action(
             self.tr("Delete Polygons"),
             self.deleteSelectedShape,
@@ -579,6 +601,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Store actions for further handling.
         self.actions = utils.struct(
+            aiMode=aiMode,
+            aiBatch=aiBatch,
             saveAuto=saveAuto,
             saveWithImageData=saveWithImageData,
             changeOutputDir=changeOutputDir,
@@ -663,9 +687,39 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.canvas.vertexSelected.connect(self.actions.removePoint.setEnabled)
 
+        self._ai_enabled = bool(
+            (self._config.get("ai") or {}).get("enabled", True)
+        )
+        self.aiPanel = AiPanel(self)
+        self.aiController = AiController(
+            self, config=self._config, parent=self
+        )
+        self.aiController.modelsChanged.connect(self.onAiModelsChanged)
+        self.aiController.modeChanged.connect(self.onAiModeChanged)
+        self.aiController.stateChanged.connect(self.onAiStateChanged)
+        self.aiController.errorOccurred.connect(self.onAiError)
+        self.aiPanel.aiModeToggled.connect(self.toggleAiMode)
+        self.aiPanel.modelChanged.connect(self.aiController.set_model)
+        self.aiPanel.promptModeChanged.connect(
+            self.aiController.set_prompt_mode
+        )
+        self.aiPanel.acceptClicked.connect(
+            self.aiController.accept_preview
+        )
+        self.aiPanel.discardClicked.connect(
+            self.aiController.discard_preview
+        )
+        self.aiPanel.clearClicked.connect(
+            self.aiController.clear_prompts
+        )
+        self.aiPanel.batchClicked.connect(self.openBatchDialog)
+        self.actions.aiMode.toggled.connect(self.toggleAiMode)
+        self.onAiModelsChanged(self.aiController.models())
+
         self.menus = utils.struct(
             file=self.menu(self.tr("&File")),
             edit=self.menu(self.tr("&Edit")),
+            ai=self.menu(self.tr("&AI")),
             view=self.menu(self.tr("&View")),
             help=self.menu(self.tr("&Help")),
             recentFiles=QtWidgets.QMenu(self.tr("Open &Recent")),
@@ -692,6 +746,8 @@ class MainWindow(QtWidgets.QMainWindow):
             ),
         )
         utils.addActions(self.menus.help, (help,))
+        utils.addActions(self.menus.ai, (aiMode, aiBatch))
+        self.menus.ai.menuAction().setVisible(self._ai_enabled)
         utils.addActions(
             self.menus.view,
             (
@@ -730,6 +786,9 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
         self.tools = self.toolbar("Tools")
+        self.aiToolBar = self.toolbar("AI")
+        self.aiToolBar.addWidget(self.aiPanel)
+        self.aiToolBar.setVisible(self._ai_enabled)
         # Menu buttons on Left
         self.actions.tool = (
             open_,
@@ -833,6 +892,116 @@ class MainWindow(QtWidgets.QMainWindow):
         self.addToolBar(Qt.LeftToolBarArea, toolbar)
         return toolbar
 
+    def onAiModelsChanged(self, models):
+        models = list(models or [])
+        current = self.aiController.current_model
+        self.aiPanel.set_models(
+            models, current=current.name if current is not None else None
+        )
+        self.actions.aiBatch.setEnabled(self._ai_enabled and bool(models))
+        if hasattr(self, "aiToolBar"):
+            self.aiToolBar.setVisible(self._ai_enabled)
+        if hasattr(self, "menus"):
+            self.menus.ai.menuAction().setVisible(self._ai_enabled)
+
+    def _syncAiUi(self):
+        on = self.aiController.mode_on
+        self.actions.aiMode.blockSignals(True)
+        self.actions.aiMode.setChecked(on)
+        self.actions.aiMode.blockSignals(False)
+        self.aiPanel.set_mode(on)
+        self.aiPanel.set_state(self.aiController.state)
+        has_image = (
+            self.canvas.pixmap is not None
+            and not self.canvas.pixmap.isNull()
+        )
+        self._set_manual_ai_actions(has_image and not on)
+        self.actions.aiMode.setEnabled(
+            has_image and self._ai_enabled and not on
+        )
+
+    def _set_manual_ai_actions(self, enabled):
+        for act in (
+            self.actions.createMode,
+            self.actions.createRectangleMode,
+            self.actions.createCircleMode,
+            self.actions.createLineMode,
+            self.actions.createPointMode,
+            self.actions.createLineStripMode,
+            self.actions.editMode,
+        ):
+            act.setEnabled(bool(enabled))
+
+    def toggleAiMode(self, checked):
+        if not self._ai_enabled:
+            self._syncAiUi()
+            return
+        ok = self.aiController.toggle_mode(bool(checked))
+        if not ok:
+            self._syncAiUi()
+
+    def onAiModeChanged(self, on):
+        self._syncAiUi()
+        if on:
+            model = self.aiController.current_model
+            name = model.name if model is not None else "-"
+            self.status("AI 标注已开启 | 模型：{}".format(name), 5000)
+        else:
+            self.status("AI 标注已关闭，已恢复手动标注", 5000)
+
+    def onAiStateChanged(self, state):
+        self.aiPanel.set_state(state)
+        if state == AiState.INFERRING.value:
+            self.status("AI 推理中…", 5000)
+        elif state == AiState.PREVIEW.value:
+            self.status("AI 预览就绪：按 Enter 接受，按 Esc 放弃", 8000)
+        elif state == AiState.PROMPTING.value:
+            self.status("AI 标注已就绪：点击图像添加提示", 5000)
+
+    def onAiError(self, message):
+        self.status(str(message), 8000)
+        QtWidgets.QMessageBox.warning(
+            self, self.tr("AI 标注错误"), str(message)
+        )
+
+    def onAiAccepted(self, shapes):
+        if not shapes:
+            return
+        # Keep a snapshot of the pre-accept state so the first AI result on an
+        # otherwise empty canvas can be undone like manual shapes.
+        self.canvas.storeShapes()
+        self.loadShapes(shapes, replace=False)
+        self.setDirty()
+        self.status("已接受 {} 个 AI 生成的多边形".format(len(shapes)), 5000)
+
+    def openBatchDialog(self):
+        if not self._ai_enabled:
+            QtWidgets.QMessageBox.information(
+                self, "AI 批量预标注", "AI 功能已在配置中禁用"
+            )
+            return
+        try:
+            models = self.aiController.models()
+        except Exception as exc:
+            models = []
+            self.onAiError("AI-E001: 读取模型目录失败: {}".format(exc))
+            return
+        self.aiPanel.set_models(
+            models,
+            current=(
+                self.aiController.current_model.name
+                if self.aiController.current_model is not None
+                else None
+            ),
+        )
+        dialog = BatchDialog(
+            self, config=self._config, models=models
+        )
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        self._batchDialog = dialog
+        dialog.show()
+        dialog.raise_()
+
     # Support Functions
 
     def noShapes(self):
@@ -877,12 +1046,19 @@ class MainWindow(QtWidgets.QMainWindow):
     def setClean(self):
         self.dirty = False
         self.actions.save.setEnabled(False)
-        self.actions.createMode.setEnabled(True)
-        self.actions.createRectangleMode.setEnabled(True)
-        self.actions.createCircleMode.setEnabled(True)
-        self.actions.createLineMode.setEnabled(True)
-        self.actions.createPointMode.setEnabled(True)
-        self.actions.createLineStripMode.setEnabled(True)
+        ai_on = (
+            getattr(self, "aiController", None) is not None
+            and self.aiController.mode_on
+        )
+        for action in (
+            self.actions.createMode,
+            self.actions.createRectangleMode,
+            self.actions.createCircleMode,
+            self.actions.createLineMode,
+            self.actions.createPointMode,
+            self.actions.createLineStripMode,
+        ):
+            action.setEnabled(not ai_on)
         title = __appname__
         if self.filename is not None:
             title = "{} - {}".format(title, self.filename)
@@ -899,6 +1075,14 @@ class MainWindow(QtWidgets.QMainWindow):
             z.setEnabled(value)
         for action in self.actions.onLoadActive:
             action.setEnabled(value)
+        ai_on = (
+            getattr(self, "aiController", None) is not None
+            and self.aiController.mode_on
+        )
+        self.actions.aiMode.setEnabled(
+            bool(value) and self._ai_enabled and not ai_on
+        )
+        self._set_manual_ai_actions(bool(value) and not ai_on)
 
     def queueEvent(self, function):
         QtCore.QTimer.singleShot(0, function)
@@ -914,6 +1098,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.labelFile = None
         self.otherData = None
         self.canvas.resetState()
+        if getattr(self, "aiController", None) is not None:
+            self.aiController.reset_session()
 
     def currentItem(self):
         items = self.labelList.selectedItems()
@@ -1646,6 +1832,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.actions.saveWithImageData.setChecked(enabled)
 
     def closeEvent(self, event):
+        if getattr(self, "aiController", None) is not None:
+            self.aiController.shutdown()
         if not self.mayContinue():
             event.ignore()
         self.settings.setValue(
