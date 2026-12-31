@@ -35,6 +35,7 @@ class OnnxPredictor(object):
 
     def __init__(self, spec, device="cpu", threshold=None):
         self.spec = spec
+        self._sam = spec.type.strip().lower() == "sam_onnx"
         self.device = str(device or "cpu").lower()
         self.threshold = float(
             spec.threshold if threshold is None else threshold
@@ -77,6 +78,18 @@ class OnnxPredictor(object):
             o.name for o in self.encoder_session.get_outputs()
         ]
         self._dec_inputs = list(self.decoder_session.get_inputs())
+        point_names = ("point_coords", "point_labels", "coords", "labels")
+        self._point_count = next(
+            (
+                inp.shape[1]
+                for inp in self._dec_inputs
+                if inp.name.lower() in point_names
+                and inp.shape
+                and len(inp.shape) >= 2
+                and isinstance(inp.shape[1], int)
+            ),
+            None,
+        )
         self._dec_outputs = [
             o.name for o in self.decoder_session.get_outputs()
         ]
@@ -109,18 +122,20 @@ class OnnxPredictor(object):
         orig_h, orig_w = image.shape[:2]
         size = int(self.spec.input_size)
         scale = min(float(size) / orig_w, float(size) / orig_h)
-        new_w = max(1, int(round(orig_w * scale)))
-        new_h = max(1, int(round(orig_h * scale)))
+        new_w = max(1, int(orig_w * scale + 0.5))
+        new_h = max(1, int(orig_h * scale + 0.5))
         resized = np.asarray(
             Image.fromarray(image).resize((new_w, new_h), Image.BILINEAR),
             dtype=np.float32,
         )
         canvas = np.zeros((size, size, 3), dtype=np.float32)
-        canvas[:new_h, :new_w] = resized / 255.0
         mean = np.asarray(self.mean, dtype=np.float32).reshape(1, 1, 3)
         std = np.asarray(self.std, dtype=np.float32).reshape(1, 1, 3)
-        canvas = (canvas - mean) / std
-        tensor = np.transpose(canvas, (2, 0, 1))[None, ...].astype(np.float32)
+        # SAM pads the normalized tensor, not the source RGB image.
+        if not self._sam:
+            canvas[:] = -mean / std
+        canvas[:new_h, :new_w] = (resized / 255.0 - mean) / std
+        tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None, ...])
         transform = {
             "orig_h": orig_h,
             "orig_w": orig_w,
@@ -145,8 +160,9 @@ class OnnxPredictor(object):
             return self._cache_embedding, self._cache_transform
         tensor, transform = self.preprocess(image)
         try:
+            dtype = _dtype_for_onnx(self._enc_input.type)
             outputs = self.encoder_session.run(
-                None, {self._enc_input.name: tensor}
+                None, {self._enc_input.name: tensor.astype(dtype, copy=False)}
             )
         except Exception as exc:
             raise AiInferenceError(
@@ -185,7 +201,8 @@ class OnnxPredictor(object):
         for x, y, label in prompt.points:
             mx, my = self._map_point(x, y, transform)
             coords.append([mx, my])
-            labels.append(int(label))
+            # Keep Labelme's -1 in Prompt/JSON; SAM reserves -1 for padding.
+            labels.append(0 if self._sam and label == -1 else int(label))
         if prompt.box is not None:
             x1, y1, x2, y2 = [float(v) for v in prompt.box]
             if x1 > x2:
@@ -198,6 +215,15 @@ class OnnxPredictor(object):
             labels.extend([2, 3])
         if not coords:
             raise AiInputError("AI-E005: 提示不能为空")
+        if self._sam:
+            # Dynamic SAM exports take one not-a-point token without a box.
+            # Fixed-size exports require padding to their declared capacity.
+            count = self._point_count or (len(coords) + int(prompt.box is None))
+            if len(coords) > count:
+                raise AiInputError("AI-E005: 提示数量超过解码器输入容量")
+            while len(coords) < count:
+                coords.append([0.0, 0.0])
+                labels.append(-1)
         point_coords = np.asarray([coords], dtype=np.float32)
         point_labels = np.asarray([labels], dtype=np.int64)
         return point_coords, point_labels
@@ -279,107 +305,93 @@ class OnnxPredictor(object):
             raise AiInferenceError("AI-E004: 解码器没有可用输入")
         return feed
 
+    def _restore_mask(self, mask, orig_shape, transform):
+        orig_h, orig_w = orig_shape[:2]
+        if mask.shape == (orig_h, orig_w):
+            return mask
+        image = Image.fromarray(mask.astype(np.float32, copy=False))
+        # Only square decoder grids include the encoder's right/bottom pad.
+        # Upsample before cropping to avoid rounding the crop on a coarse grid.
+        if transform is not None and mask.shape[0] == mask.shape[1]:
+            size = transform["input_size"]
+            if transform["new_w"] < size or transform["new_h"] < size:
+                if image.size != (size, size):
+                    image = image.resize((size, size), Image.BILINEAR)
+                x, y = int(transform["pad_x"]), int(transform["pad_y"])
+                image = image.crop(
+                    (x, y, x + transform["new_w"], y + transform["new_h"])
+                )
+        if image.size != (orig_w, orig_h):
+            image = image.resize((orig_w, orig_h), Image.BILINEAR)
+        return np.asarray(image)
+
     def _postprocess(
         self, outputs, prompt, orig_shape, t0, model_name, transform=None
     ):
-        mask_arr = None
-        score_arr = None
-        mask_idx = None
-        for idx, (name, out) in enumerate(zip(self._dec_outputs, outputs)):
-            lname = name.lower()
-            if "mask" in lname and mask_arr is None:
-                mask_arr = out
-                mask_idx = idx
-            elif (
-                "iou" in lname or "score" in lname
-            ) and score_arr is None:
-                score_arr = out
-        if mask_arr is None:
-            if not outputs:
-                raise AiInferenceError("AI-E004: 解码器没有输出")
-            mask_arr = outputs[0]
-            mask_idx = 0
-        if score_arr is None:
-            for idx, out in enumerate(outputs):
-                if idx != mask_idx and np.asarray(out).size <= 64:
-                    score_arr = out
-                    break
+        if not outputs:
+            raise AiInferenceError("AI-E004: 解码器没有输出")
+        names = [name.lower() for name in self._dec_outputs]
+        mask_indices = []
         scores = None
-        if score_arr is not None:
-            scores = np.asarray(score_arr, dtype=np.float64).reshape(-1)
-        mask = np.asarray(mask_arr)
+        for idx, (name, out) in enumerate(zip(names, outputs)):
+            if "iou" in name or "score" in name:
+                if scores is None:
+                    scores = np.asarray(out, dtype=np.float64).reshape(-1)
+            elif "mask" in name or "logit" in name or "prob" in name:
+                mask_indices.append(idx)
+        # A SAM export may expose both low_res_masks and final masks.
+        mask_idx = min(
+            mask_indices,
+            key=lambda i: ("low_res" in names[i], names[i] != "masks"),
+            default=0,
+        )
+        if scores is None:
+            for idx, out in enumerate(outputs):
+                if (
+                    idx != mask_idx and idx not in mask_indices
+                    and np.ndim(out) <= 2 and np.size(out) <= 64
+                ):
+                    scores = np.asarray(out, dtype=np.float64).reshape(-1)
+                    break
+        mask = np.asarray(outputs[mask_idx])
+        if not mask.size:
+            raise AiInferenceError("AI-E004: 解码器输出的掩膜尺寸无效")
         if mask.ndim == 4:
             mask = mask[0]
-        score_val = None
+        best = 0
         if mask.ndim == 3:
-            if mask.shape[0] <= 8 and mask.shape[0] < mask.shape[1]:
-                candidates = mask.shape[0]
-                if candidates > 1:
-                    if scores is not None and scores.size >= candidates:
-                        best = int(np.argmax(scores[:candidates]))
-                        score_val = float(scores[best])
-                    else:
-                        best = 0
-                    mask = mask[best]
-                else:
-                    mask = mask[0]
-                    if score_val is None and scores is not None and scores.size:
-                        score_val = float(scores[0])
-            else:
-                mask = mask[..., 0]
-                if score_val is None and scores is not None and scores.size:
-                    score_val = float(scores[0])
-        elif mask.ndim == 2:
-            if scores is not None and scores.size:
-                score_val = float(scores[0])
-        else:
+            # Prefer SAM's C,H,W layout; also accept H,W,C exports.
+            if scores is not None and scores.size in (mask.shape[0], mask.shape[-1]):
+                if scores.size != mask.shape[0]:
+                    mask = np.moveaxis(mask, -1, 0)
+            elif mask.shape[-1] < min(mask.shape[:2]):
+                mask = np.moveaxis(mask, -1, 0)
+            if scores is not None and scores.size == mask.shape[0]:
+                best = int(np.argmax(scores))
+            mask = mask[best]
+        if mask.ndim != 2:
             raise AiInferenceError(
                 "AI-E004: 不支持的掩膜输出形状: {}".format(mask.shape)
             )
-        if score_val is None and scores is not None and scores.size:
-            score_val = float(scores[0])
-        mask_f = mask.astype(np.float32)
-        if mask_arr.dtype == np.bool_ or (
-            mask_f.size and mask_f.min() >= 0.0 and mask_f.max() <= 1.0
-        ):
-            prob = mask_f
-        else:
-            prob = 1.0 / (1.0 + np.exp(-np.clip(mask_f, -60.0, 60.0)))
-        orig_h, orig_w = int(orig_shape[0]), int(orig_shape[1])
-        if prob.shape != (orig_h, orig_w) and transform is not None:
-            size = float(transform["input_size"])
-            if (
-                transform["new_h"] < transform["input_size"]
-                or transform["new_w"] < transform["input_size"]
-            ):
-                mh, mw = prob.shape
-                crop_h = max(
-                    1,
-                    int(
-                        round(
-                            mh * transform["new_h"] / size
-                        )
-                    ),
-                )
-                crop_w = max(
-                    1,
-                    int(
-                        round(
-                            mw * transform["new_w"] / size
-                        )
-                    ),
-                )
-                y0 = int(round(mh * transform["pad_y"] / size))
-                x0 = int(round(mw * transform["pad_x"] / size))
-                prob = prob[y0 : y0 + crop_h, x0 : x0 + crop_w]
-        if prob.shape != (orig_h, orig_w):
-            prob = np.asarray(
-                Image.fromarray(prob.astype(np.float32)).resize(
-                    (orig_w, orig_h), Image.BILINEAR
-                ),
-                dtype=np.float32,
-            )
-        binary = prob > float(self.threshold)
+        score_val = None
+        if scores is not None and scores.size:
+            score_val = float(scores[best])
+        name = names[mask_idx]
+        # SAM's floating masks are logits even if all happen to lie in [0, 1].
+        logits = (
+            np.issubdtype(mask.dtype, np.floating)
+            and "prob" not in name
+            and (self._sam or "logit" in name or mask.min() < 0 or mask.max() > 1)
+        )
+        values = self._restore_mask(mask, orig_shape, transform)
+        threshold = self.threshold
+        if logits:
+            # Compare in logit space to avoid sigmoid rounding at the boundary.
+            if 0 < threshold < 1:
+                threshold = np.log(threshold / (1 - threshold))
+            else:
+                threshold = -np.inf if threshold == 0 else np.inf
+        binary = values > threshold
         if (
             score_val is not None
             and score_val < float(self.spec.score_threshold)

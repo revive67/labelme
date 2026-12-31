@@ -1,3 +1,18 @@
+## 个人课程实践 · labelme 5.2.1 + 本地辅助标注
+
+基于 `b68871f` 开发。**请从本目录安装**，不要用下方上游说明中的 `pip install labelme` 代替，否则会安装 PyPI 版本。Windows PowerShell（实测 Python 3.12）：
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[ai]"
+$models = "$HOME\.labelme\models"
+New-Item -ItemType Directory -Force $models | Out-Null
+Copy-Item -Recurse -Force examples\ai_models\color_demo, examples\ai_models\tiny_demo $models
+.\.venv\Scripts\python.exe -m labelme examples\ai_models\color_demo\sample.png
+```
+
+开启 AI 标注，选 `color_demo`，前景点选左圆，再用背景点排除右方块。按 Enter 接受，关闭 AI 模式后编辑、保存。框提示和批量请换用 `tiny_demo`，并使用单独的测试目录。两个示例均为规则模型，不含 SAM 权重。[模型与验证步骤](examples/ai_models/README.md) · [个人仓库交付材料](https://github.com/revive67/labelme/tree/main/deliverables)。以下为上游介绍及课程扩展说明。
+
 <h1 align="center">
   <img src="labelme/icons/icon.png"><br/>labelme
 </h1>

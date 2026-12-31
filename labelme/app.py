@@ -713,7 +713,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self.aiController.clear_prompts
         )
         self.aiPanel.batchClicked.connect(self.openBatchDialog)
-        self.actions.aiMode.toggled.connect(self.toggleAiMode)
         self.onAiModelsChanged(self.aiController.models())
 
         self.menus = utils.struct(
@@ -916,9 +915,7 @@ class MainWindow(QtWidgets.QMainWindow):
             and not self.canvas.pixmap.isNull()
         )
         self._set_manual_ai_actions(has_image and not on)
-        self.actions.aiMode.setEnabled(
-            has_image and self._ai_enabled and not on
-        )
+        self.actions.aiMode.setEnabled(has_image and self._ai_enabled)
 
     def _set_manual_ai_actions(self, enabled):
         for act in (
@@ -969,12 +966,18 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         # Keep a snapshot of the pre-accept state so the first AI result on an
         # otherwise empty canvas can be undone like manual shapes.
-        self.canvas.storeShapes()
+        if not self.canvas.shapesBackups:
+            self.canvas.storeShapes()
         self.loadShapes(shapes, replace=False)
         self.setDirty()
         self.status("已接受 {} 个 AI 生成的多边形".format(len(shapes)), 5000)
 
     def openBatchDialog(self):
+        for existing in self.findChildren(BatchDialog):
+            if existing.isVisible():
+                existing.raise_()
+                existing.activateWindow()
+                return
         if not self._ai_enabled:
             QtWidgets.QMessageBox.information(
                 self, "AI 批量预标注", "AI 功能已在配置中禁用"
@@ -1034,8 +1037,9 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.output_dir:
                 label_file_without_path = osp.basename(label_file)
                 label_file = osp.join(self.output_dir, label_file_without_path)
-            self.saveLabels(label_file)
-            return
+            if self.saveLabels(label_file):
+                return
+            # Keep the dirty flag and Save action if auto-save failed.
         self.dirty = True
         self.actions.save.setEnabled(True)
         title = __appname__
@@ -1079,9 +1083,7 @@ class MainWindow(QtWidgets.QMainWindow):
             getattr(self, "aiController", None) is not None
             and self.aiController.mode_on
         )
-        self.actions.aiMode.setEnabled(
-            bool(value) and self._ai_enabled and not ai_on
-        )
+        self.actions.aiMode.setEnabled(bool(value) and self._ai_enabled)
         self._set_manual_ai_actions(bool(value) and not ai_on)
 
     def queueEvent(self, function):
@@ -1117,10 +1119,12 @@ class MainWindow(QtWidgets.QMainWindow):
     # Callbacks
 
     def undoShapeEdit(self):
+        if not self.canvas.isShapeRestorable:
+            return
         self.canvas.restoreShape()
         self.labelList.clear()
         self.loadShapes(self.canvas.shapes)
-        self.actions.undo.setEnabled(self.canvas.isShapeRestorable)
+        self.setDirty()
 
     def tutorial(self):
         url = "https://github.com/wkentaro/labelme/tree/main/examples/tutorial"  # NOQA
@@ -1456,7 +1460,10 @@ class MainWindow(QtWidgets.QMainWindow):
             flag = item.checkState() == Qt.Checked
             flags[key] = flag
         try:
-            imagePath = osp.relpath(self.imagePath, osp.dirname(filename))
+            try:
+                imagePath = osp.relpath(self.imagePath, osp.dirname(filename))
+            except ValueError:  # Windows: image and labels on different drives
+                imagePath = osp.abspath(self.imagePath)
             imageData = self.imageData if self._config["store_data"] else None
             if osp.dirname(filename) and not osp.exists(osp.dirname(filename)):
                 os.makedirs(osp.dirname(filename))
@@ -1481,7 +1488,7 @@ class MainWindow(QtWidgets.QMainWindow):
             # disable allows next and previous image to proceed
             # self.filename = filename
             return True
-        except LabelFileError as e:
+        except (OSError, LabelFileError) as e:
             self.errorMessage(
                 self.tr("Error saving label data"), self.tr("<b>%s</b>") % e
             )
@@ -1832,10 +1839,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.actions.saveWithImageData.setChecked(enabled)
 
     def closeEvent(self, event):
-        if getattr(self, "aiController", None) is not None:
-            self.aiController.shutdown()
+        for dialog in self.findChildren(BatchDialog):
+            if dialog.isVisible() and not dialog.close():
+                self.status("正在结束批量任务，请稍后再关闭主窗口。")
+                event.ignore()
+                return
         if not self.mayContinue():
             event.ignore()
+            return
+        if getattr(self, "aiController", None) is not None:
+            self.aiController.shutdown()
         self.settings.setValue(
             "filename", self.filename if self.filename else ""
         )
@@ -1992,7 +2005,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._saveFile(self.labelFile.filename)
         elif self.output_file:
             self._saveFile(self.output_file)
-            self.close()
+            if not self.dirty:
+                self.close()
         else:
             self._saveFile(self.saveFileDialog())
 
@@ -2111,7 +2125,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return True
         elif answer == mb.Save:
             self.saveFile()
-            return True
+            return not self.dirty
         else:  # answer == mb.Cancel
             return False
 

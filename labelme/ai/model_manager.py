@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import os.path as osp
 
@@ -53,8 +54,13 @@ class ModelManager(object):
 
     def __init__(self, model_dir):
         self.model_dir = osp.abspath(osp.expanduser(str(model_dir)))
-        os.makedirs(self.model_dir, exist_ok=True)
         self.invalid_models = []
+        if not osp.isdir(self.model_dir):
+            try:
+                os.makedirs(self.model_dir, exist_ok=True)
+            except OSError as exc:
+                # AI is optional: a bad model directory must not break editing.
+                logger.warning("Cannot create AI model directory: %s", exc)
 
     def _parse_manifest(self, manifest_path, model_dir):
         with open(manifest_path, "r", encoding="utf-8") as f:
@@ -71,10 +77,10 @@ class ModelManager(object):
         if isinstance(input_size, bool) or not isinstance(input_size, int):
             raise ValueError("input_size 必须是正整数")
         spec = ModelSpec(
-            name=str(data["name"]),
-            type=str(data["type"]),
-            encoder=str(data["encoder"]),
-            decoder=str(data["decoder"]),
+            name=data["name"],
+            type=data["type"],
+            encoder=data["encoder"],
+            decoder=data["decoder"],
             input_size=input_size,
             prompt_types=[str(p) for p in prompt_types],
             threshold=data.get("threshold", 0.5),
@@ -91,11 +97,10 @@ class ModelManager(object):
     def list_models(self):
         self.invalid_models = []
         specs = []
-        if not osp.isdir(self.model_dir):
-            return specs
         try:
             names = sorted(os.listdir(self.model_dir))
-        except OSError:
+        except OSError as exc:
+            self.invalid_models.append({"path": self.model_dir, "errors": [str(exc)]})
             return specs
         for name in names:
             model_dir = osp.join(self.model_dir, name)
@@ -115,6 +120,8 @@ class ModelManager(object):
                 ok, errors = self.validate(spec)
                 if not ok:
                     raise ValueError("; ".join(errors))
+                if any(previous.name == spec.name for previous in specs):
+                    raise ValueError("模型名称重复: {}".format(spec.name))
                 specs.append(spec)
             except Exception as exc:
                 message = str(exc)
@@ -153,8 +160,8 @@ class ModelManager(object):
                 errors.append("不支持的 prompt_types: {}".format(bad))
         for key in ("threshold", "score_threshold"):
             value = getattr(spec, key)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                errors.append("{} 必须为数字".format(key))
+            if type(value) not in (int, float) or not math.isfinite(value):
+                errors.append("{} 必须为有限数字".format(key))
         if isinstance(spec.threshold, (int, float)) and not (
             0.0 <= float(spec.threshold) <= 1.0
         ):
@@ -176,11 +183,11 @@ class ModelManager(object):
                 if (
                     not isinstance(value, list)
                     or len(value) != 3
-                    or not all(isinstance(v, (int, float)) for v in value)
+                    or not all(type(v) in (int, float) and math.isfinite(v) for v in value)
                 ):
                     errors.append("{} 必须是 3 个数字组成的数组".format(key))
-        if spec.std is not None and any(float(v) == 0 for v in spec.std):
-            errors.append("std 不能包含 0")
+                elif key == "std" and any(v <= 0 for v in value):
+                    errors.append("std 必须为正数")
         for field in ("encoder", "decoder"):
             try:
                 resolve_model_file(spec, field)

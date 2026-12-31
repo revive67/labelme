@@ -1,5 +1,4 @@
 import threading
-import time
 
 from qtpy import QtCore
 
@@ -46,6 +45,7 @@ class AiWorker(QtCore.QObject):
 
     def clear_cache(self):
         with self._lock:
+            self._cancel.set()
             self._pending = None
             if self._running:
                 self._clear_requested = True
@@ -105,12 +105,13 @@ class AiWorker(QtCore.QObject):
                     continue
             req_id = request["request_id"]
             try:
-                t0 = time.perf_counter()
                 predictor = self._get_predictor(request)
+                # Loading ONNX sessions can take longer than a prompt or image
+                # change. Do not start an obsolete native call in that case.
+                with self._lock:
+                    if self._is_stale_locked():
+                        continue
                 result = predictor.predict(request["image"], request["prompt"])
-                result.elapsed_ms = round(
-                    float(result.elapsed_ms), 2
-                )
                 with self._lock:
                     stale = self._is_stale_locked()
                 if not stale:

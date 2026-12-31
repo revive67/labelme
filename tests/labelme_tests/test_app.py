@@ -55,8 +55,7 @@ def test_MainWindow_open_json(qtbot):
         win.close()
 
 
-@pytest.mark.gui
-def test_MainWindow_open_dir(qtbot):
+def _open_raw_dir(qtbot):
     directory = osp.join(data_dir, "raw")
     win = labelme.app.MainWindow(filename=directory)
     qtbot.addWidget(win)
@@ -65,15 +64,25 @@ def test_MainWindow_open_dir(qtbot):
 
 
 @pytest.mark.gui
+def test_MainWindow_open_dir(qtbot):
+    win = _open_raw_dir(qtbot)
+    assert win.filename == win.imageList[0]
+
+
+@pytest.mark.gui
 def test_MainWindow_openNextImg(qtbot):
-    win = test_MainWindow_open_dir(qtbot)
+    win = _open_raw_dir(qtbot)
     win.openNextImg()
+    assert win.filename == win.imageList[1]
 
 
 @pytest.mark.gui
 def test_MainWindow_openPrevImg(qtbot):
-    win = test_MainWindow_open_dir(qtbot)
+    win = _open_raw_dir(qtbot)
     win.openNextImg()
+    assert win.filename == win.imageList[1]
+    win.openPrevImg()
+    assert win.filename == win.imageList[0]
 
 
 @pytest.mark.gui
@@ -110,4 +119,7 @@ def test_MainWindow_annotate_jpg(qtbot):
     win.saveFile()
 
     labelme.testing.assert_labelfile_sanity(out_file)
+    assert win.loadFile(out_file)
+    assert [s.label for s in win.canvas.shapes] == [label]
+    assert [(p.x(), p.y()) for p in win.canvas.shapes[0].points] == points
     shutil.rmtree(tmp_dir)

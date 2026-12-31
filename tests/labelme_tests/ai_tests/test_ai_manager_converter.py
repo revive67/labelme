@@ -138,6 +138,7 @@ def test_penalty_model_manager_resolve_rejects_absolute(tmp_path, ai_model_dir):
         manager.resolve_path(spec, "encoder")
     except AiModelError as exc:
         assert "相对路径" in str(exc)
+        assert exc.code == "AI-E002" and str(exc).count("AI-E") == 1
     else:
         assert False, "absolute path must be rejected"
 
@@ -152,3 +153,42 @@ def test_config_has_ai_defaults_and_partial_merge():
     assert merged["ai"]["threshold"] == 0.7
     assert merged["ai"]["keep_existing"] is True
     assert merged["ai"]["min_polygon_area"] == 16
+
+
+def test_unavailable_model_directory_is_nonfatal(tmp_path):
+    path = tmp_path / "not_a_directory"
+    path.write_bytes(b"leave intact")
+    manager = ModelManager(str(path))
+    assert manager.list_models() == []
+    assert manager.invalid_models[0]["path"] == str(path)
+    assert path.read_bytes() == b"leave intact"
+
+
+def test_manifest_rejects_invalid_numeric_fields(ai_model_dir):
+    manager = ModelManager(ai_model_dir)
+    spec = manager.list_models()[0]
+    spec.mean = [True, 1, 1]
+    spec.std = [1, 0, None]
+    spec.score_threshold = float("nan")
+    ok, errors = manager.validate(spec)
+    assert not ok and len(errors) == 3
+
+
+def test_diagonal_regions_keep_both_global_offsets():
+    mask = np.zeros((120, 120), dtype=bool)
+    mask[40:60, 70:90] = True
+    mask[60:80, 90:110] = True
+    polys = MaskConverter().mask_to_polygons(mask)
+    assert len(polys) == 2
+    centers = sorted(tuple(p.mean(axis=0)) for p in polys)
+    assert np.allclose(centers, [(79.5, 49.5), (99.5, 69.5)], atol=1)
+
+
+def test_winding_hole_does_not_replace_outer_boundary():
+    mask = np.ones((96, 96), dtype=bool)
+    mask[10:86:4, 10:86] = False
+    mask[10:83, 10] = False
+    poly, = MaskConverter().mask_to_polygons(mask)
+    assert polygon_area(poly) > 8900
+    assert np.all((poly >= 0) & (poly <= 95))
+    assert not np.array_equal(poly[0], poly[-1])

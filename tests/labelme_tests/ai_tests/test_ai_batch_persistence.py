@@ -1,10 +1,10 @@
-import copy
 import json
 import os
 import os.path as osp
 from dataclasses import replace
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from labelme.ai.batch import BatchAnnotator
@@ -132,6 +132,112 @@ def test_batch_overwrites_when_skip_existing_false(tmp_path, ai_config):
     assert "shapes" in data and data["shapes"]
 
 
+@pytest.mark.parametrize("skip_existing", [True, False])
+def test_batch_rejects_all_colliding_images(tmp_path, ai_config, skip_existing):
+    src, out = tmp_path / "imgs", tmp_path / "out"
+    _make_images(src, 2)
+    Image.new("RGB", (64, 64)).save(src / "img_00.JPG")
+    out.mkdir()
+    target = out / "img_00.json"
+    if not skip_existing:
+        target.write_bytes(b'{"manual": true}')
+
+    summary = BatchAnnotator().start(
+        _config(ai_config, src, out, skip_existing)
+    )
+
+    assert summary["success"] == 1 and (out / "img_01.json").is_file()
+    assert summary["failed"] == 2 and summary["skipped"] == 0
+    assert [osp.basename(item["file"]) for item in summary["failed_files"]] == [
+        "img_00.JPG",
+        "img_00.png",
+    ]
+    assert all("AI-E008" in item["error"] for item in summary["failed_files"])
+    if skip_existing:
+        assert not target.exists()
+    else:
+        assert target.read_bytes() == b'{"manual": true}'
+
+
+def test_batch_failed_save_preserves_original(tmp_path, ai_config, monkeypatch):
+    src, out = tmp_path / "imgs", tmp_path / "out"
+    _make_images(src, 1)
+    out.mkdir()
+    target = out / "img_00.json"
+    target.write_bytes(b'{"manual": true}')
+
+    def fail_save(data, stream, **kwargs):
+        stream.write('{"partial":')
+        raise OSError("disk full")
+
+    monkeypatch.setattr(json, "dump", fail_save)
+    summary = BatchAnnotator().start(_config(ai_config, src, out, False))
+    assert summary["failed"] == 1
+    assert "AI-E008" in summary["failed_files"][0]["error"]
+    assert target.read_bytes() == b'{"manual": true}'
+    assert list(out.iterdir()) == [target]
+
+
+def test_batch_output_directory_is_not_a_skipped_label(tmp_path, ai_config):
+    src, out = tmp_path / "imgs", tmp_path / "out"
+    _make_images(src, 1)
+    target = out / "img_00.json"
+    target.mkdir(parents=True)
+    summary = BatchAnnotator().start(_config(ai_config, src, out))
+    assert summary["failed"] == 1 and summary["skipped"] == 0
+    assert "AI-E008" in summary["failed_files"][0]["error"]
+    assert target.is_dir()
+
+
+def test_batch_skip_protects_concurrent_save(tmp_path, ai_config, monkeypatch):
+    src, out = tmp_path / "imgs", tmp_path / "out"
+    _make_images(src, 1)
+    target = out / "img_00.json"
+    save = LabelFile.save
+
+    def save_after_manual_edit(self, **kwargs):
+        target.write_bytes(b'{"manual": true}')
+        return save(self, **kwargs)
+
+    monkeypatch.setattr(LabelFile, "save", save_after_manual_edit)
+    summary = BatchAnnotator().start(_config(ai_config, src, out))
+    assert summary["skipped"] == 1 and summary["success"] == 0
+    assert target.read_bytes() == b'{"manual": true}'
+    assert list(out.iterdir()) == [target]
+
+
+def test_batch_matches_rotated_photo_on_reload(tmp_path, ai_config):
+    src, out = tmp_path / "照片", tmp_path / "out"
+    src.mkdir()
+    exif = Image.Exif()
+    exif[274] = 6  # Display rotated 90 degrees clockwise.
+    Image.new("RGB", (96, 64)).save(src / "示例.jpg", exif=exif)
+    summary = BatchAnnotator().start(_config(ai_config, src, out))
+    assert summary["success"] == 1
+    target = out / "示例.json"
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert (data["imageWidth"], data["imageHeight"]) == (64, 96)
+    assert data["imagePath"] == osp.relpath(src / "示例.jpg", out)
+    assert LabelFile(str(target)).shapes
+
+
+def test_batch_cross_drive_image_path(tmp_path, ai_config, monkeypatch):
+    src, out = tmp_path / "imgs", tmp_path / "out"
+    _make_images(src, 1)
+    image = str(src / "img_00.png")
+    relpath = osp.relpath
+
+    def cross_drive(path, start=osp.curdir):
+        if path == image:
+            raise ValueError("different drives")
+        return relpath(path, start)
+
+    monkeypatch.setattr(osp, "relpath", cross_drive)
+    summary = BatchAnnotator().start(_config(ai_config, src, out))
+    assert summary["success"] == 1
+    assert LabelFile(str(out / "img_00.json")).imagePath == image
+
+
 def test_batch_single_failure_does_not_stop_others(tmp_path, ai_config):
     input_dir = tmp_path / "imgs"
     output_dir = tmp_path / "out"
@@ -169,6 +275,18 @@ def test_batch_cancel_stops_after_current_image(tmp_path, ai_config):
     assert summary["success"] == 1
     assert len(seen) == 1
     assert len([n for n in os.listdir(output_dir) if n.endswith(".json")]) == 1
+
+
+def test_batch_cancel_before_worker_start(tmp_path, ai_config):
+    src, out = tmp_path / "imgs", tmp_path / "out"
+    _make_images(src, 1)
+    annotator = BatchAnnotator()
+    annotator.configure(_config(ai_config, src, out))
+    annotator.cancel()
+    summary = annotator.start()
+    assert summary["cancelled"] and summary["success"] == 0
+    assert not (out / "img_00.json").exists()
+    assert annotator.start()["success"] == 1
 
 
 def test_batch_missing_auto_prompt_fails_with_e009(tmp_path, ai_config):

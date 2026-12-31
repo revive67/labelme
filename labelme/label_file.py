@@ -2,7 +2,9 @@ import base64
 import contextlib
 import io
 import json
+import os
 import os.path as osp
+import tempfile
 
 import PIL.Image
 
@@ -24,8 +26,8 @@ def open(name, mode):
         encoding = None
     else:
         encoding = "utf-8"
-    yield io.open(name, mode, encoding=encoding)
-    return
+    with io.open(name, mode, encoding=encoding) as stream:
+        yield stream
 
 
 class LabelFileError(Exception):
@@ -176,6 +178,7 @@ class LabelFile(object):
         imageData=None,
         otherData=None,
         flags=None,
+        skip_existing=False,
     ):
         if imageData is not None:
             imageData = base64.b64encode(imageData).decode("utf-8")
@@ -199,9 +202,30 @@ class LabelFile(object):
             assert key not in data
             data[key] = value
         try:
-            with open(filename, "w") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            # Keep the last good annotation even if serialization or closing
+            # the stream fails. Use the same filesystem for atomic replacement.
+            directory = osp.dirname(osp.abspath(filename))
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+                pending = tmp.name
+            try:
+                with open(pending, "w") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                if skip_existing:
+                    # No check-then-replace race with concurrent human edits.
+                    publish = os.rename if os.name == "nt" else os.link
+                    try:
+                        publish(pending, filename)
+                    except FileExistsError:
+                        if not osp.isfile(filename):
+                            raise
+                        return False
+                else:
+                    os.replace(pending, filename)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(pending)
             self.filename = filename
+            return True
         except Exception as e:
             raise LabelFileError(e)
 

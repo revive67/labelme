@@ -2,6 +2,7 @@ import copy
 import os
 import os.path as osp
 import threading
+from collections import Counter
 
 import numpy as np
 from PIL import Image
@@ -10,10 +11,12 @@ from qtpy import QtCore
 from labelme.label_file import LabelFile
 from labelme.label_file import LabelFileError
 from labelme.logger import logger
+from labelme.utils import apply_exif_orientation
 
 from .converter import MaskConverter
 from .models import AiAutoPromptError
 from .models import AiError
+from .models import AiSaveError
 from .predictor import OnnxPredictor
 
 
@@ -29,7 +32,7 @@ IMAGE_EXTENSIONS = (
 
 
 def scan_images(input_dir):
-    if not osp.isdir(input_dir):
+    if not input_dir or not osp.isdir(input_dir):
         raise AiError("输入目录不存在: {}".format(input_dir), code="AI-E007")
     names = []
     for name in os.listdir(input_dir):
@@ -38,6 +41,23 @@ def scan_images(input_dir):
             names.append(name)
     names.sort()
     return [osp.join(input_dir, name) for name in names]
+
+
+def _save_annotation(json_path, image_path, shapes, image_shape, skip_existing):
+    directory = osp.dirname(json_path)
+    try:
+        reference = osp.relpath(image_path, directory)
+    except ValueError:  # Windows paths on different drives.
+        reference = osp.abspath(image_path)
+
+    return LabelFile().save(
+        filename=json_path,
+        shapes=shapes,
+        imagePath=reference,
+        imageHeight=image_shape[0],
+        imageWidth=image_shape[1],
+        skip_existing=skip_existing,
+    )
 
 
 class BatchAnnotator(QtCore.QObject):
@@ -52,6 +72,7 @@ class BatchAnnotator(QtCore.QObject):
 
     def configure(self, config):
         self._config = dict(config)
+        self._cancel_event.clear()
 
     def cancel(self):
         self._cancel_event.set()
@@ -60,7 +81,6 @@ class BatchAnnotator(QtCore.QObject):
     def start(self, config=None):
         if config is not None:
             self.configure(config)
-        self._cancel_event.clear()
         try:
             summary = self.run_batch(self._config)
         except Exception as exc:
@@ -70,6 +90,8 @@ class BatchAnnotator(QtCore.QObject):
                 message = "AI-E007: {}".format(exc)
             self.failed.emit(message)
             return None
+        finally:
+            self._cancel_event.clear()
         self.finished.emit(summary)
         return summary
 
@@ -85,12 +107,27 @@ class BatchAnnotator(QtCore.QObject):
             raise AiAutoPromptError(
                 "AI-E009: 模型未声明 auto_prompt，请在交互模式下使用或更换支持自动提示的模型"
             )
-        if not osp.isdir(input_dir):
-            raise AiError(
-                "批量输入目录不存在: {}".format(input_dir), code="AI-E007"
-            )
-        os.makedirs(output_dir, exist_ok=True)
         images = scan_images(input_dir)
+        summary = {
+            "total": len(images),
+            "success": 0,
+            "skipped": 0,
+            "failed": 0,
+            "failed_files": [],
+            "cancelled": self._cancel_event.is_set(),
+            "output_dir": output_dir,
+        }
+        if summary["cancelled"]:
+            return summary
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except OSError as exc:
+            raise AiSaveError("无法创建输出目录: {}".format(exc)) from exc
+        json_paths = [
+            osp.join(output_dir, osp.splitext(osp.basename(path))[0] + ".json")
+            for path in images
+        ]
+        counts = Counter(map(osp.normcase, json_paths))
         predictor = OnnxPredictor(
             spec,
             device=config.get("device", "cpu"),
@@ -103,31 +140,30 @@ class BatchAnnotator(QtCore.QObject):
         )
         skip_existing = bool(config.get("skip_existing", True))
         default_label = str(config.get("default_label") or "object")
-        summary = {
-            "total": len(images),
-            "success": 0,
-            "skipped": 0,
-            "failed": 0,
-            "failed_files": [],
-            "cancelled": False,
-            "output_dir": output_dir,
-        }
-        done = 0
-        for image_path in images:
+        for done, (image_path, json_path) in enumerate(
+            zip(images, json_paths), 1
+        ):
             if self._cancel_event.is_set():
                 summary["cancelled"] = True
                 break
             basename = osp.basename(image_path)
-            stem = osp.splitext(basename)[0]
-            json_path = osp.join(output_dir, stem + ".json")
-            if skip_existing and osp.exists(json_path):
-                summary["skipped"] += 1
-                done += 1
-                self.progress.emit(done, len(images), basename)
-                continue
             try:
+                if counts[osp.normcase(json_path)] > 1:
+                    raise AiSaveError(
+                        "多张图片对应同一标注文件，请先重命名图片: {}".format(
+                            json_path
+                        )
+                    )
+                if osp.lexists(json_path):
+                    if not osp.isfile(json_path):
+                        raise AiSaveError(
+                            "输出路径不是文件: {}".format(json_path)
+                        )
+                    if skip_existing:
+                        summary["skipped"] += 1
+                        continue
                 with Image.open(image_path) as img:
-                    arr = np.asarray(img.convert("RGB"))
+                    arr = np.asarray(apply_exif_orientation(img).convert("RGB"))
                 result = predictor.predict_auto(arr)
                 polygons = converter.mask_to_polygons(
                     result.mask,
@@ -165,24 +201,14 @@ class BatchAnnotator(QtCore.QObject):
                     shape.update(copy.deepcopy(metadata))
                     shapes.append(shape)
                 try:
-                    LabelFile().save(
-                        filename=json_path,
-                        shapes=shapes,
-                        imagePath=osp.relpath(
-                            image_path, osp.dirname(json_path)
-                        ),
-                        imageHeight=arr.shape[0],
-                        imageWidth=arr.shape[1],
-                        imageData=None,
-                        otherData={},
-                        flags={},
+                    saved = _save_annotation(
+                        json_path, image_path, shapes, arr.shape, skip_existing
                     )
-                except LabelFileError as exc:
-                    raise AiError(
-                        "AI-E008: 标注文件保存失败: {}".format(exc),
-                        code="AI-E008",
+                except (LabelFileError, OSError) as exc:
+                    raise AiSaveError(
+                        "标注文件保存失败: {}".format(exc)
                     ) from exc
-                summary["success"] += 1
+                summary["success" if saved else "skipped"] += 1
             except Exception as exc:
                 summary["failed"] += 1
                 if isinstance(exc, AiError):
@@ -197,6 +223,6 @@ class BatchAnnotator(QtCore.QObject):
                     image_path,
                     message,
                 )
-            done += 1
-            self.progress.emit(done, len(images), basename)
+            finally:
+                self.progress.emit(done, len(images), basename)
         return summary

@@ -83,12 +83,15 @@ class MaskConverter(object):
             return []
         height = int(arr.shape[0] if height is None else height)
         width = int(arr.shape[1] if width is None else width)
-        labels = measure.label(binary, connectivity=2)
+        # find_contours separates foreground pixels that only touch at a
+        # corner. Use the same connectivity so neither polygon is discarded.
+        labels = measure.label(binary, connectivity=1)
         polygons = []
         for region in measure.regionprops(labels):
             if float(region.area) < min_area:
                 continue
-            comp = labels == region.label
+            top, left, _, _ = region.bbox
+            comp = region.image
             # Pad with a false border so components touching the image edge
             # still produce a closed contour instead of an open polyline.
             padded = np.pad(
@@ -100,19 +103,21 @@ class MaskConverter(object):
             contours = measure.find_contours(padded, 0.5)
             if not contours:
                 continue
-            contour = max(contours, key=len)
+            # A winding hole can have a longer perimeter than the exterior.
+            contour = max(contours, key=polygon_area)
             pts = np.column_stack(
-                [contour[:, 1] - 1.0, contour[:, 0] - 1.0]
+                [contour[:, 1] + left - 1.0, contour[:, 0] + top - 1.0]
             ).astype(np.float64)
-            if len(pts) > 1 and np.allclose(pts[0], pts[-1]):
-                pts = pts[:-1]
-            pts = simplify_rdp(pts, epsilon)
-            if len(pts) < 3:
-                continue
-            if polygon_area(pts) < min_area:
-                continue
             pts[:, 0] = np.clip(pts[:, 0], 0.0, max(0.0, width - 1.0))
             pts[:, 1] = np.clip(pts[:, 1], 0.0, max(0.0, height - 1.0))
+            pts = simplify_rdp(pts, epsilon)
+            if len(pts) > 1 and np.allclose(pts[0], pts[-1]):
+                pts = pts[:-1]
+            if len(pts) < 3:
+                continue
+            area = polygon_area(pts)
+            if area <= 0 or area < min_area:
+                continue
             polygons.append(pts)
         polygons.sort(key=polygon_area, reverse=True)
         return polygons

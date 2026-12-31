@@ -1,4 +1,4 @@
-import os.path as osp
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, List, Optional, Sequence, Tuple
@@ -11,6 +11,11 @@ class AiError(Exception):
 
     def __init__(self, message, code=None):
         self.message = str(message)
+        # Older callers include a specific subcode (e.g. invalid manifest
+        # vs failed model loading). Keep the typed code and display in sync.
+        prefix = re.match(r"^(AI-E\d{3}):", self.message)
+        if prefix and code is None:
+            code = prefix.group(1)
         if code is not None:
             self.code = code
         if self.message.startswith("{}:".format(self.code)):

@@ -252,6 +252,7 @@ class BatchDialog(QtWidgets.QDialog):
         self._thread = None
         self._worker = None
         self._running = False
+        self._close_pending = False
 
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
@@ -392,6 +393,7 @@ class BatchDialog(QtWidgets.QDialog):
         self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
+        self._thread.finished.connect(self._worker.deleteLater)
         self._thread.started.connect(self._worker.start)
         self._set_running(True)
         self.logEdit.appendPlainText("开始任务：{}".format(input_dir))
@@ -423,6 +425,9 @@ class BatchDialog(QtWidgets.QDialog):
             )
         self._set_running(False)
         self._cleanup_thread()
+        if self._close_pending:
+            self.close()
+            return
         QtWidgets.QMessageBox.information(
             self, "AI 批量预标注", "任务结束，请查看日志汇总。"
         )
@@ -431,6 +436,9 @@ class BatchDialog(QtWidgets.QDialog):
         self.logEdit.appendPlainText("任务失败：{}".format(message))
         self._set_running(False)
         self._cleanup_thread()
+        if self._close_pending:
+            self.close()
+            return
         QtWidgets.QMessageBox.warning(
             self, "AI 批量预标注", message
         )
@@ -449,26 +457,28 @@ class BatchDialog(QtWidgets.QDialog):
 
     def _cleanup_thread(self):
         thread = self._thread
-        worker = self._worker
+        # Only called after the worker emitted its final result. Never kill a
+        # native inference call or an in-flight annotation write.
+        if thread is not None:
+            thread.quit()
+            thread.wait()
+            thread.deleteLater()
         self._thread = None
         self._worker = None
-        if thread is not None:
-            thread.quit()
-            if not thread.wait(3000):
-                thread.terminate()
-                thread.wait(500)
-            thread.deleteLater()
-        if worker is not None:
-            worker.deleteLater()
+
+    def reject(self):
+        # QDialog handles Esc via reject(), bypassing closeEvent.
+        if self._running:
+            self.close()
+            return
+        super(BatchDialog, self).reject()
 
     def closeEvent(self, event):
-        if self._running and self._worker is not None:
-            self._worker.cancel()
-        thread = self._thread
-        if thread is not None:
-            thread.quit()
-            if not thread.wait(3000):
-                thread.terminate()
-                thread.wait(500)
-        self._running = False
+        if self._running:
+            if not self._close_pending:
+                self._close_pending = True
+                self._cancel()
+            event.ignore()
+            return
+        self._close_pending = False
         super(BatchDialog, self).closeEvent(event)

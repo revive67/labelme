@@ -1,0 +1,20 @@
+{
+  "name": "color_demo",
+  "type": "sam_onnx",
+  "input_size": 128,
+  "encoder": "encoder.onnx",
+  "decoder": "decoder.onnx",
+  "prompt_types": [
+    "point"
+  ],
+  "mean": [
+    0,
+    0,
+    0
+  ],
+  "std": [
+    1,
+    1,
+    1
+  ]
+}

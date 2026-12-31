@@ -1,7 +1,6 @@
 import copy
 import json
-import os
-import os.path as osp
+import shutil
 
 import numpy as np
 import pytest
@@ -157,6 +156,103 @@ def test_ai_mode_end_to_end_click_preview_accept_save_undo(
         win.actions.aiMode.trigger()
         assert win.aiController.mode_on is False
         assert win.actions.createMode.isEnabled() is True
+    finally:
+        win.dirty = False
+        win.close()
+
+
+@pytest.mark.gui
+def test_ai_menu_shortcut_and_consecutive_undo(qtbot, tmp_path, ai_config):
+    img = tmp_path / "sample.png"
+    _write_sample(img)
+    win = _make_window(qtbot, ai_config, img)
+    changes = []
+    win.aiController.modeChanged.connect(changes.append)
+    try:
+        win.activateWindow()
+        qtbot.waitUntil(win.isActiveWindow)
+        win.actions.aiMode.trigger()
+        assert changes == [True] and win.actions.aiMode.isEnabled()
+        for x in (70, 210):
+            with qtbot.waitSignal(win.aiController.previewReady, timeout=10000):
+                qtbot.mouseClick(
+                    win.canvas, QtCore.Qt.LeftButton, pos=_canvas_pos(win, x, 100)
+                )
+            qtbot.keyClick(win.canvas, QtCore.Qt.Key_Return)
+        assert len(win.canvas.shapes) == 2
+        qtbot.keyClick(
+            win.canvas,
+            QtCore.Qt.Key_A,
+            modifier=QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier,
+        )
+        assert changes == [True, False] and not win.aiPanel.modeButton.isChecked()
+        for remaining in (1, 0):
+            qtbot.keyClick(
+                win.canvas, QtCore.Qt.Key_Z, modifier=QtCore.Qt.ControlModifier
+            )
+            assert len(win.canvas.shapes) == len(win.labelList) == remaining
+        assert not win.actions.undo.isEnabled()
+    finally:
+        win.dirty = False
+        win.close()
+
+
+@pytest.mark.gui
+def test_ai_switch_image_rejects_previous_preview(qtbot, tmp_path, ai_config):
+    first, second = tmp_path / "first.png", tmp_path / "second.png"
+    _write_sample(first)
+    _write_sample(second, size=(160, 120))
+    win = _make_window(qtbot, ai_config, first)
+    ctrl = win.aiController
+    try:
+        win.aiPanel.modeButton.click()
+        with qtbot.waitSignal(ctrl.previewReady, timeout=10000):
+            ctrl.add_point_prompt(210, 100)
+        assert win.loadFile(str(second))
+        assert ctrl.mode_on and win.canvas.ai_mode
+        assert not win.aiPanel.acceptButton.isEnabled()
+        qtbot.keyClick(win.canvas, QtCore.Qt.Key_Return)
+        assert not win.canvas.shapes and not win.dirty
+        with qtbot.waitSignal(ctrl.previewReady, timeout=10000):
+            ctrl.add_point_prompt(80, 60)
+        assert ctrl.preview.mask.shape == (120, 160)
+        win.aiPanel.acceptButton.click()
+        prompt = win.canvas.shapes[0].other_data["ai_prompt"]
+        assert prompt["points"] == [[80.0, 60.0, 1]]
+    finally:
+        win.dirty = False
+        win.close()
+
+
+@pytest.mark.gui
+def test_ai_model_selector_matches_default_and_accepted_metadata(
+    qtbot, tmp_path, ai_config
+):
+    models = tmp_path / "models"
+    other = models / "tiny_other"
+    shutil.copytree(models / "tiny_demo", other)
+    manifest = other / "manifest.json"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace("tiny_demo", "tiny_other"),
+        encoding="utf-8",
+    )
+    ai_config["ai"]["default_model"] = "tiny_other"
+    img = tmp_path / "sample.png"
+    _write_sample(img)
+    win = _make_window(qtbot, ai_config, img)
+    try:
+        win.aiPanel.modeButton.click()
+        assert win.aiPanel.current_model_name() == "tiny_other"
+        with qtbot.waitSignal(win.aiController.previewReady, timeout=10000):
+            win.aiController.add_point_prompt(100, 100)
+        win.aiPanel.modelCombo.setCurrentText("tiny_demo")
+        assert win.aiPanel.current_model_name() == "tiny_demo"
+        assert not win.aiPanel.acceptButton.isEnabled()
+        assert win.canvas._ai_preview_image is None
+        with qtbot.waitSignal(win.aiController.previewReady, timeout=10000):
+            win.aiController.add_point_prompt(150, 100)
+        win.aiPanel.acceptButton.click()
+        assert win.canvas.shapes[0].other_data["ai_model"] == "tiny_demo"
     finally:
         win.dirty = False
         win.close()

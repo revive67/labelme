@@ -1,8 +1,8 @@
 import copy
 import hashlib
 import os.path as osp
-import numpy as np
 
+import numpy as np
 from qtpy import QtCore
 from qtpy import QtGui
 
@@ -13,7 +13,6 @@ from labelme.shape import Shape
 from .converter import MaskConverter
 from .model_manager import ModelManager
 from .models import AiDependencyError
-from .models import AiEmptyResultError
 from .models import AiError
 from .models import AiInputError
 from .models import AiState
@@ -72,6 +71,7 @@ class AiController(QtCore.QObject):
         self._box = None
         self._preview = None
         self._request_id = 0
+        self._request_image_shape = None
         self._prompt_mode = "foreground"
         self._worker = None
         self._thread = None
@@ -135,14 +135,10 @@ class AiController(QtCore.QObject):
         logger.warning("AI assistant error: %s", message)
         self.errorOccurred.emit(str(message))
 
-    def _sync_overlay(self, mask=None, points=None, box=None):
+    def _sync_overlay(self, mask=None):
         if self.canvas is None or not hasattr(self.canvas, "setAiPreview"):
             return
-        self.canvas.setAiPreview(
-            mask,
-            list(self._points) if points is None else points,
-            self._box if box is None else box,
-        )
+        self.canvas.setAiPreview(mask, list(self._points), self._box)
 
     def _ensure_worker(self):
         if self._worker is not None:
@@ -150,13 +146,14 @@ class AiController(QtCore.QObject):
         self._thread = QtCore.QThread()
         self._worker = AiWorker()
         self._worker.moveToThread(self._thread)
+        self._thread.finished.connect(self._worker.deleteLater)
         self._worker.resultReady.connect(self._on_result)
         self._worker.failed.connect(self._on_failed)
         self._worker.progress.connect(self._on_progress)
         self._thread.start()
 
     def _dispatch_request(self, request):
-        if self._worker is None:
+        if self._worker is None or not self._awaiting_result(request["request_id"]):
             return
         self._worker.submit(request)
 
@@ -186,8 +183,8 @@ class AiController(QtCore.QObject):
                 )
                 self._turn_off()
                 return False
-            self.modelsChanged.emit(models)
             if not models:
+                self.modelsChanged.emit(models)
                 details = ""
                 if self.model_manager.invalid_models:
                     details = "；无效模型：" + "；".join(
@@ -219,6 +216,7 @@ class AiController(QtCore.QObject):
                     (m for m in models if m.name == default_name), None
                 )
                 if chosen is None:
+                    self.modelsChanged.emit(models)
                     self._emit_error(
                         "AI-E002: 配置中的默认模型不存在: {}".format(
                             default_name
@@ -229,6 +227,7 @@ class AiController(QtCore.QObject):
             if chosen is None:
                 chosen = models[0]
             self._current_model = chosen
+            self.modelsChanged.emit(models)
             try:
                 self._ensure_worker()
             except Exception as exc:
@@ -246,7 +245,7 @@ class AiController(QtCore.QObject):
                 self.canvas, "setAiMode"
             ):
                 self.canvas.setAiMode(True)
-            self._sync_overlay(None, [], None)
+            self._sync_overlay()
             self.modelChanged.emit(chosen.name)
             self.modeChanged.emit(True)
             self._state = AiState.PROMPTING
@@ -282,34 +281,23 @@ class AiController(QtCore.QObject):
         self.stateChanged.emit(AiState.IDLE.value)
 
     def set_model(self, name):
-        models = self.model_manager.list_models()
-        self.modelsChanged.emit(models)
+        try:
+            models = self.model_manager.list_models()
+        except Exception as exc:
+            self._emit_error("AI-E001: 读取模型目录失败: {}".format(exc))
+            return False
         spec = next((m for m in models if m.name == name), None)
         if spec is None:
+            self.modelsChanged.emit(models)
             self._emit_error("AI-E002: 模型不存在或无效: {}".format(name))
             return False
-        if (
-            self._current_model is not None
-            and self._current_model.name == spec.name
-            and self._mode_on
-        ):
-            return True
+        changed = self._current_model != spec
         self._current_model = spec
-        self.modelChanged.emit(spec.name)
-        if self._mode_on:
-            self._request_id += 1
-            if self._worker is not None:
-                self._worker.cancel()
-                self._worker.clear_cache()
-            self._points = []
-            self._box = None
-            self._preview = None
-            self._sync_overlay(None, [], None)
-            self.previewCleared.emit()
-            self.promptUpdated.emit(self.prompts)
-            self.busyChanged.emit(False)
-            self._state = AiState.PROMPTING
-            self.stateChanged.emit(AiState.PROMPTING.value)
+        if changed and self._mode_on:
+            self.reset_session()
+        self.modelsChanged.emit(models)
+        if changed:
+            self.modelChanged.emit(spec.name)
         return True
 
     def set_prompt_mode(self, mode):
@@ -358,7 +346,7 @@ class AiController(QtCore.QObject):
         else:
             qimage = getattr(self.window, "image", None)
             if qimage is None or not hasattr(qimage, "isNull") or qimage.isNull():
-                raise AiInputError("AI-E005: 请先打开一张图片")
+                raise AiInputError("请先打开一张图片", code="AI-E005")
             rgb = qimage.convertToFormat(QtGui.QImage.Format_RGB888)
             w, h = rgb.width(), rgb.height()
             ptr = rgb.bits()
@@ -371,23 +359,26 @@ class AiController(QtCore.QObject):
         self._image_cache = np.ascontiguousarray(arr)
         return self._image_cache
 
-    def _in_bounds(self, x, y):
-        try:
-            image = self._get_image_rgb()
-        except AiError:
-            raise
-        h, w = image.shape[:2]
-        return 0.0 <= float(x) < float(w) and 0.0 <= float(y) < float(h)
-
-    def add_point_prompt(self, x, y, label=1):
+    def _can_prompt(self, kind):
         if not self._mode_on:
             self._emit_error("AI-E005: 请先开启 AI 标注模式")
+            return False
+        if self._current_model is None:
+            self._emit_error("AI-E001: 未选择可用模型")
+            return False
+        if kind not in self._current_model.prompt_types:
+            self._emit_error("AI-E005: 当前模型不支持 {} 提示".format(kind))
+            return False
+        return True
+
+    def add_point_prompt(self, x, y, label=1):
+        if not self._can_prompt("point"):
             return False
         try:
             x = float(x)
             y = float(y)
-            label = int(label)
-        except (TypeError, ValueError):
+            label = float(label)
+        except (TypeError, ValueError, OverflowError):
             self._emit_error("AI-E005: 无效的提示坐标或标签")
             return False
         if label not in (1, -1):
@@ -397,30 +388,23 @@ class AiController(QtCore.QObject):
             self._emit_error("AI-E005: 提示坐标必须是有限数值")
             return False
         try:
-            inside = self._in_bounds(x, y)
+            image = self._get_image_rgb()
         except AiError as exc:
             self._emit_error(str(exc))
             return False
-        if not inside:
+        h, w = image.shape[:2]
+        if not (0 <= x < w and 0 <= y < h):
             self._emit_error("AI-E005: 请点击图像范围内的区域")
             return False
-        self._points.append((x, y, label))
-        had_preview = self._preview is not None
-        self._preview = None
-        if had_preview:
-            self.previewCleared.emit()
-        self._sync_overlay(None, self._points, self._box)
-        self.promptUpdated.emit(self.prompts)
-        self._submit()
-        return True
+        self._points.append((x, y, int(label)))
+        return self._submit(image)
 
     def set_box_prompt(self, box):
-        if not self._mode_on:
-            self._emit_error("AI-E005: 请先开启 AI 标注模式")
+        if not self._can_prompt("box"):
             return False
         try:
             x1, y1, x2, y2 = [float(v) for v in box]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self._emit_error("AI-E005: 无效的矩形框提示")
             return False
         if not all(np.isfinite([x1, y1, x2, y2])):
@@ -444,37 +428,21 @@ class AiController(QtCore.QObject):
             self._emit_error("AI-E005: 矩形框太小或位于图像外")
             return False
         self._box = (x1, y1, x2, y2)
-        had_preview = self._preview is not None
-        self._preview = None
-        if had_preview:
-            self.previewCleared.emit()
-        self._sync_overlay(None, self._points, self._box)
-        self.promptUpdated.emit(self.prompts)
-        self._submit()
-        return True
+        return self._submit(image)
 
-    def _submit(self):
-        if not self._mode_on:
-            return False
-        prompt = Prompt(points=list(self._points), box=self._box)
-        if prompt.is_empty():
-            self._emit_error("AI-E005: 请先添加点或矩形框提示")
-            self._set_state(AiState.PROMPTING)
-            return False
-        if self._current_model is None:
-            self._emit_error("AI-E001: 未选择可用模型")
-            return False
-        try:
-            image = self._get_image_rgb()
-        except AiError as exc:
-            self._emit_error(str(exc))
-            self._preview = None
-            self._set_state(AiState.PROMPTING)
-            self._sync_overlay(None, self._points, self._box)
-            self.busyChanged.emit(False)
-            return False
+    def _submit(self, image):
         self._request_id += 1
         request_id = self._request_id
+        self._request_image_shape = image.shape[:2]
+        prompt = Prompt(points=list(self._points), box=self._box)
+        had_preview = self._preview is not None
+        self._preview = None
+        self._sync_overlay()
+        if had_preview:
+            self.previewCleared.emit()
+        self.promptUpdated.emit(self.prompts)
+        if request_id != self._request_id:
+            return False
         request = {
             "request_id": request_id,
             "image": image,
@@ -483,8 +451,9 @@ class AiController(QtCore.QObject):
             "device": self._ai_cfg.get("device", "cpu"),
             "threshold": float(self._ai_cfg.get("threshold", 0.5)),
         }
-        self._state = AiState.INFERRING
-        self.stateChanged.emit(AiState.INFERRING.value)
+        self._set_state(AiState.INFERRING)
+        if not self._awaiting_result(request_id):
+            return False
         self.busyChanged.emit(True)
         self.requestReady.emit(request)
         return True
@@ -508,35 +477,37 @@ class AiController(QtCore.QObject):
         elif action == "clear":
             self.clear_prompts()
 
+    def _awaiting_result(self, request_id):
+        return (
+            self._mode_on
+            and self._state == AiState.INFERRING
+            and request_id == self._request_id
+        )
+
     def _on_result(self, request_id, result):
-        if (
-            not self._mode_on
-            or request_id != self._request_id
-            or result is None
-        ):
+        if not self._awaiting_result(request_id):
             return
         mask = getattr(result, "mask", None)
-        if mask is None or not bool(np.any(mask)):
-            self._preview = None
+        if (
+            getattr(mask, "shape", None) != self._request_image_shape
+            or not np.any(mask)
+        ):
+            self.discard_preview()
             self._emit_error("AI-E006: 未检测到有效区域")
-            self._sync_overlay(None, self._points, self._box)
-            self.previewCleared.emit()
-            self._state = AiState.PROMPTING
-            self.stateChanged.emit(AiState.PROMPTING.value)
-            self.busyChanged.emit(False)
             return
         self._preview = result
-        self._sync_overlay(mask, self._points, self._box)
-        self._state = AiState.PREVIEW
-        self.stateChanged.emit(AiState.PREVIEW.value)
-        self.previewReady.emit(result)
+        self._sync_overlay(mask)
+        self._set_state(AiState.PREVIEW)
         self.busyChanged.emit(False)
+        self.previewReady.emit(result)
 
     def _on_failed(self, request_id, message):
-        if not self._mode_on or request_id != self._request_id:
+        if not self._awaiting_result(request_id):
             return
-        self._state = AiState.ERROR
-        self.stateChanged.emit(AiState.ERROR.value)
+        self._fallback_to_manual(message)
+
+    def _fallback_to_manual(self, message):
+        self._set_state(AiState.ERROR)
         self._turn_off()
         self._emit_error(message)
 
@@ -550,18 +521,19 @@ class AiController(QtCore.QObject):
             polygons = self.converter.mask_to_polygons(
                 mask, width=w, height=h
             )
+        except AiDependencyError as exc:
+            self._fallback_to_manual(str(exc))
+            return []
         except AiError as exc:
+            self.discard_preview()
             self._emit_error(str(exc))
             return []
         except Exception as exc:
+            self.discard_preview()
             self._emit_error("AI-E006: 掩膜转换失败: {}".format(exc))
             return []
         if not polygons:
-            self._preview = None
-            self._sync_overlay(None, self._points, self._box)
-            self.previewCleared.emit()
-            self._state = AiState.PROMPTING
-            self.stateChanged.emit(AiState.PROMPTING.value)
+            self.discard_preview()
             self._emit_error("AI-E006: 未检测到有效多边形")
             return []
         prompt = result.prompt or Prompt(
@@ -590,18 +562,7 @@ class AiController(QtCore.QObject):
             shape.close()
             shape.other_data = copy.deepcopy(metadata)
             shapes.append(shape)
-        self._request_id += 1
-        if self._worker is not None:
-            self._worker.cancel()
-        self._points = []
-        self._box = None
-        self._preview = None
-        self._sync_overlay(None, [], None)
-        self.previewCleared.emit()
-        self.promptUpdated.emit(self.prompts)
-        self.busyChanged.emit(False)
-        self._state = AiState.PROMPTING
-        self.stateChanged.emit(AiState.PROMPTING.value)
+        self.clear_prompts()
         accepted_cb = getattr(self.window, "onAiAccepted", None)
         if callable(accepted_cb):
             accepted_cb(shapes)
@@ -617,7 +578,7 @@ class AiController(QtCore.QObject):
         if self._worker is not None:
             self._worker.cancel()
         self._preview = None
-        self._sync_overlay(None, self._points, self._box)
+        self._sync_overlay()
         self.previewCleared.emit()
         self.busyChanged.emit(False)
         self._state = AiState.PROMPTING
@@ -630,8 +591,10 @@ class AiController(QtCore.QObject):
         self._points = []
         self._box = None
         self._preview = None
-        if self.canvas is not None and hasattr(self.canvas, "setAiPreview"):
-            self.canvas.setAiPreview(None, [], None)
+        if self.canvas is not None and hasattr(self.canvas, "clearAiPreview"):
+            self.canvas.clearAiPreview()
+        else:
+            self._sync_overlay()
         self.previewCleared.emit()
         self.promptUpdated.emit(self.prompts)
         self.busyChanged.emit(False)
@@ -639,34 +602,18 @@ class AiController(QtCore.QObject):
         self.stateChanged.emit(self._state.value)
 
     def reset_session(self):
-        self._request_id += 1
         if self._worker is not None:
-            self._worker.cancel()
             self._worker.clear_cache()
-        self._points = []
-        self._box = None
-        self._preview = None
         self._image_cache_key = None
         self._image_cache = None
-        if self.canvas is not None and hasattr(self.canvas, "setAiPreview"):
-            self.canvas.setAiPreview(None, [], None)
-        self.previewCleared.emit()
-        self.promptUpdated.emit(self.prompts)
-        self.busyChanged.emit(False)
-        self._state = AiState.PROMPTING if self._mode_on else AiState.IDLE
-        self.stateChanged.emit(self._state.value)
+        self.clear_prompts()
 
     def shutdown(self):
         self._turn_off()
-        thread = self._thread
-        worker = self._worker
+        if self._thread is not None:
+            # Native inference cannot be safely interrupted. Let the cancelled
+            # call return before releasing the thread and its worker.
+            self._thread.quit()
+            self._thread.wait()
         self._thread = None
         self._worker = None
-        if worker is not None:
-            worker.cancel()
-            worker.clear_cache()
-        if thread is not None:
-            thread.quit()
-            if not thread.wait(3000):
-                thread.terminate()
-                thread.wait(500)

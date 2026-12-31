@@ -1,16 +1,18 @@
 import copy
 import os.path as osp
 import shutil
+import threading
 import time
 
 import numpy as np
+import pytest
 from qtpy import QtCore
 
 from labelme.ai.controller import AiController
+from labelme.ai.models import AiDependencyError
 from labelme.ai.models import AiState
 from labelme.ai.models import PredictionResult
 from labelme.ai.models import Prompt
-from labelme.config import get_default_config
 
 from .conftest import FakeWindow
 
@@ -114,6 +116,147 @@ def test_stale_result_and_invalid_point_are_ignored(qtbot, ai_config, fake_windo
         assert errors and "AI-E005" in errors[0]
         assert ctrl.state == AiState.PROMPTING
     finally:
+        ctrl.shutdown()
+
+
+@pytest.mark.parametrize(
+    "action", ["discard_preview", "clear_prompts", "reset_session"]
+)
+def test_cancelled_callbacks_cannot_replace_latest_preview(
+    qtbot, monkeypatch, ai_config, fake_window, action
+):
+    ctrl = _controller(qtbot, ai_config, fake_window)
+    requests, errors = [], []
+    ctrl.errorOccurred.connect(errors.append)
+    try:
+        assert ctrl.toggle_mode(True)
+        monkeypatch.setattr(ctrl._worker, "submit", requests.append)
+        assert ctrl.add_point_prompt(30, 40)
+        old = requests[-1]
+        getattr(ctrl, action)()
+        assert ctrl.state == AiState.PROMPTING
+        retained = [(30.0, 40.0, 1)] if action == "discard_preview" else []
+        assert ctrl.prompts["points"] == retained
+        assert ctrl.set_box_prompt((50, 60, 100, 120))
+        current = requests[-1]
+        result = PredictionResult(
+            np.ones(current["image"].shape[:2], dtype=bool),
+            0.95,
+            1.0,
+            "tiny_demo",
+            current["prompt"],
+        )
+        ctrl._on_result(old["request_id"], result)
+        ctrl._on_failed(old["request_id"], "stale")
+        assert ctrl.state == AiState.INFERRING and ctrl.preview is None
+        ctrl._on_result(current["request_id"], result)
+        ctrl._on_failed(current["request_id"], "duplicate completion")
+        assert ctrl.preview is result and not errors
+        shapes = ctrl.accept_preview()
+        assert shapes[0].other_data["ai_prompt"] == current["prompt"].to_metadata()
+        assert ctrl.accept_preview() == []
+    finally:
+        ctrl.shutdown()
+
+
+def test_invalid_masks_keep_prompts_and_release_busy_state(
+    qtbot, monkeypatch, ai_config, fake_window
+):
+    ctrl = _controller(qtbot, ai_config, fake_window)
+    requests, busy = [], []
+    ctrl.busyChanged.connect(busy.append)
+    try:
+        assert ctrl.toggle_mode(True)
+        monkeypatch.setattr(ctrl._worker, "submit", requests.append)
+        for mask in (None, np.zeros((200, 300), bool), np.ones((20, 30), bool)):
+            assert ctrl.set_box_prompt((30, 40, 80, 90))
+            request = requests[-1]
+            result = PredictionResult(mask, 0.7, 1, "tiny_demo", request["prompt"])
+            with qtbot.waitSignal(ctrl.errorOccurred) as error:
+                ctrl._on_result(request["request_id"], result)
+            assert error.args[0].startswith("AI-E006:")
+            assert busy[-2:] == [True, False]
+            assert ctrl.state == AiState.PROMPTING and ctrl.preview is None
+            assert fake_window.canvas._ai_box == (30, 40, 80, 90)
+            assert ctrl.accept_preview() == []
+    finally:
+        ctrl.shutdown()
+
+
+def test_unsupported_prompt_keeps_valid_preview(qtbot, ai_config, fake_window):
+    ctrl = _controller(qtbot, ai_config, fake_window)
+    errors = []
+    ctrl.errorOccurred.connect(errors.append)
+    try:
+        assert ctrl.toggle_mode(True)
+        ctrl.current_model.prompt_types = ["point"]
+        with qtbot.waitSignal(ctrl.previewReady, timeout=10000):
+            assert ctrl.add_point_prompt(100, 100)
+        preview = ctrl.preview
+        assert not ctrl.set_box_prompt((10, 10, 80, 80))
+        assert ctrl.preview is preview and ctrl.prompts["box"] is None
+        assert errors[-1].startswith("AI-E005:")
+        ctrl.clear_prompts()
+        ctrl.current_model.prompt_types = ["box"]
+        assert not ctrl.add_point_prompt(100, 100)
+        assert ctrl.prompts["points"] == [] and ctrl.mode_on
+    finally:
+        ctrl.shutdown()
+
+
+def test_missing_converter_dependency_restores_manual_mode(
+    qtbot, ai_config, fake_window, monkeypatch
+):
+    def unavailable(*args, **kwargs):
+        raise AiDependencyError("scikit-image")
+
+    ctrl = _controller(qtbot, ai_config, fake_window)
+    monkeypatch.setattr(ctrl.converter, "mask_to_polygons", unavailable)
+    try:
+        assert ctrl.toggle_mode(True)
+        with qtbot.waitSignal(ctrl.previewReady, timeout=10000):
+            assert ctrl.add_point_prompt(100, 100)
+        with qtbot.waitSignal(ctrl.errorOccurred) as error:
+            assert ctrl.accept_preview() == []
+        assert error.args[0].startswith("AI-E010:")
+        assert ctrl.state == AiState.IDLE and not fake_window.canvas.ai_mode
+        assert not fake_window.accepted and ctrl.preview is None
+    finally:
+        ctrl.shutdown()
+
+
+def test_cancel_during_model_load_skips_obsolete_inference(
+    qtbot, monkeypatch, ai_config, fake_window
+):
+    loading, resume = threading.Event(), threading.Event()
+    calls = []
+
+    class Predictor:
+        def __init__(self, spec, **kwargs):
+            loading.set()
+            assert resume.wait(timeout=5)
+
+        def predict(self, image, prompt):
+            calls.append(prompt.points)
+            mask = np.ones(image.shape[:2], dtype=bool)
+            return PredictionResult(mask, 1, 0, "tiny_demo", prompt)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("labelme.ai.worker.OnnxPredictor", Predictor)
+    ctrl = _controller(qtbot, ai_config, fake_window)
+    try:
+        assert ctrl.toggle_mode(True)
+        assert ctrl.add_point_prompt(30, 40)
+        qtbot.waitUntil(loading.is_set)
+        ctrl.reset_session()
+        assert ctrl.add_point_prompt(50, 60)
+        with qtbot.waitSignal(ctrl.previewReady, timeout=5000):
+            resume.set()
+        assert calls == [[(50.0, 60.0, 1)]]
+    finally:
+        resume.set()
         ctrl.shutdown()
 
 
