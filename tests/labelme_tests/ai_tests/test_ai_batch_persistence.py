@@ -206,19 +206,32 @@ def test_batch_skip_protects_concurrent_save(tmp_path, ai_config, monkeypatch):
     assert list(out.iterdir()) == [target]
 
 
-def test_batch_matches_rotated_photo_on_reload(tmp_path, ai_config):
+def test_batch_matches_rotated_photo_on_reload(tmp_path, ai_config, monkeypatch):
+    from labelme.cli.json_to_dataset import main
+
     src, out = tmp_path / "照片", tmp_path / "out"
     src.mkdir()
     exif = Image.Exif()
     exif[274] = 6  # Display rotated 90 degrees clockwise.
     Image.new("RGB", (96, 64)).save(src / "示例.jpg", exif=exif)
-    summary = BatchAnnotator().start(_config(ai_config, src, out))
+    config = _config(ai_config, src, out)
+    config["default_label"] = "样本"
+    summary = BatchAnnotator().start(config)
     assert summary["success"] == 1
     target = out / "示例.json"
     data = json.loads(target.read_text(encoding="utf-8"))
     assert (data["imageWidth"], data["imageHeight"]) == (64, 96)
     assert data["imagePath"] == osp.relpath(src / "示例.jpg", out)
     assert LabelFile(str(target)).shapes
+    export = tmp_path / "导出"
+    monkeypatch.setattr("sys.argv", ["labelme_json_to_dataset", str(target), "-o", str(export)])
+    main()
+    for name in ("img.png", "label.png", "label_viz.png"):
+        with Image.open(export / name) as image:
+            assert image.size == (64, 96)
+    assert (export / "label_names.txt").read_text(encoding="utf-8").splitlines() == [
+        "_background_", "样本"
+    ]
 
 
 def test_batch_cross_drive_image_path(tmp_path, ai_config, monkeypatch):

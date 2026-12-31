@@ -1,10 +1,11 @@
 import argparse
-import base64
+import io
 import json
 import os
 import os.path as osp
 
 import imgviz
+import numpy as np
 import PIL.Image
 
 from labelme.logger import logger
@@ -36,15 +37,17 @@ def main():
     if not osp.exists(out_dir):
         os.mkdir(out_dir)
 
-    data = json.load(open(json_file))
+    with io.open(json_file, encoding="utf-8") as f:
+        data = json.load(f)
     imageData = data.get("imageData")
 
     if not imageData:
         imagePath = os.path.join(os.path.dirname(json_file), data["imagePath"])
-        with open(imagePath, "rb") as f:
-            imageData = f.read()
-            imageData = base64.b64encode(imageData).decode("utf-8")
-    img = utils.img_b64_to_arr(imageData)
+        # External photos retain EXIF; embedded images are already oriented.
+        with PIL.Image.open(imagePath) as photo:
+            img = np.array(utils.apply_exif_orientation(photo))
+    else:
+        img = utils.img_b64_to_arr(imageData)
 
     label_name_to_value = {"_background_": 0}
     for shape in sorted(data["shapes"], key=lambda x: x["label"]):
@@ -70,7 +73,7 @@ def main():
     utils.lblsave(osp.join(out_dir, "label.png"), lbl)
     PIL.Image.fromarray(lbl_viz).save(osp.join(out_dir, "label_viz.png"))
 
-    with open(osp.join(out_dir, "label_names.txt"), "w") as f:
+    with io.open(osp.join(out_dir, "label_names.txt"), "w", encoding="utf-8") as f:
         for lbl_name in label_names:
             f.write(lbl_name + "\n")
 
